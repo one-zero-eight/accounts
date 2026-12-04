@@ -59,9 +59,12 @@ from src.modules.mirror_session import router as router_mirror_session  # noqa: 
 from src.modules.tokens.routes import router as router_tokens  # noqa: E402, I001
 from src.modules.rooms.routes import router as router_rooms  # noqa: E402, I001
 
+from src.modules.oauth.routes import router as router_oauth  # noqa: E402, I001
+
 app.include_router(router_users)
 app.include_router(router_providers)
 app.include_router(router_logout)
 app.include_router(router_mirror_session)
 app.include_router(router_tokens)
 app.include_router(router_rooms)
+app.include_router(router_oauth)

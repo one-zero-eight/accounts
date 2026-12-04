@@ -16,6 +16,7 @@ from src.storages.mongo.models import User
 class TokenRepository:
     ALGORITHM = "RS256"
     MIRROR_TRANSFER_AUD = "mirror-session"
+    OAUTH_ACCESS_TOKEN_LIFETIME = timedelta(hours=1)
     private_jwt_key = RSAKey.import_key(settings.auth.jwt_private_key.get_secret_value())
     public_jwt_key = RSAKey.import_key(settings.auth.jwt_public_key)
 
@@ -75,6 +76,28 @@ class TokenRepository:
         data = TokenRepository._generate_user_payload(user)
         access_token = TokenRepository._create_token(data=data, expires_delta=timedelta(days=1), scopes=["me"])
         return access_token
+
+    @classmethod
+    def create_oauth_access_token(
+        cls, user: User, *, issuer: str, client_id: str, grant_id: str, scopes: list[str]
+    ) -> str:
+        """User access token for an OAuth app: the claims of `create_user_access_token` plus iss/client_id/grant_id, 1 hour."""
+        data = cls._generate_user_payload(user) | {"iss": issuer, "client_id": client_id, "grant_id": grant_id}
+        return cls._create_token(data=data, expires_delta=cls.OAUTH_ACCESS_TOKEN_LIFETIME, scopes=scopes)
+
+    @classmethod
+    def decode_oauth_access_token(cls, token: str) -> dict | None:
+        """Claims of a valid, unexpired OAuth access token (has client_id and grant_id, no aud), else None."""
+        try:
+            claims = jwt.decode(token, cls.public_jwt_key).claims
+            JWTClaimsRegistry(exp={"essential": True}).validate(claims)
+        except JoseError:
+            return None
+        if "aud" in claims:
+            return None
+        if not isinstance(claims.get("client_id"), str) or not isinstance(claims.get("grant_id"), str):
+            return None
+        return claims
 
     @classmethod
     def create_impersonation_token(cls, uid: str, email: str) -> str:

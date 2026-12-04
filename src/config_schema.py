@@ -55,6 +55,17 @@ class Authentication(SettingsEntityModel):
     "Secret key for sessions. Use 'openssl rand -hex 32' to generate keys"
 
 
+class OAuth(SettingsEntityModel):
+    """OAuth 2.1 authorization server for third-party apps (MCP clients)"""
+
+    issuer: str
+    "Public URL of this API, the OAuth `issuer`, e.g. https://api.innohassle.ru/accounts/v0 (no trailing slash)"
+    consent_url: str
+    "Website page where the user approves an app, e.g. https://innohassle.ru/account/authorize"
+    resources: list[str] = []
+    "Accepted `resource` values (RFC 8707), e.g. https://api.innohassle.ru/catix/v0/mcp"
+
+
 class Mongo(SettingsEntityModel):
     uri: SecretStr
     "MongoDB database connection URI"
@@ -77,6 +88,8 @@ class Settings(SettingsEntityModel):
     "Allowed origins for CORS: from which domains requests to the API are allowed"
     auth: Authentication
     "Authentication settings"
+    oauth: OAuth | None = None
+    "OAuth authorization server settings; OAuth endpoints answer 404 without it"
     innopolis_sso: InnopolisSSO | None = None
     "Innopolis SSO settings (only for production)"
     telegram: Telegram | None = None
