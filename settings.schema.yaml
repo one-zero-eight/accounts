@@ -109,6 +109,31 @@ $defs:
     - uri
     title: Mongo
     type: object
+  OAuth:
+    additionalProperties: false
+    description: OAuth 2.1 authorization server for third-party apps (MCP clients)
+    properties:
+      issuer:
+        description: Public URL of this API, the OAuth `issuer`, e.g. https://api.innohassle.ru/accounts/v0
+          (no trailing slash)
+        title: Issuer
+        type: string
+      consent_url:
+        description: Website page where the user approves an app, e.g. https://innohassle.ru/account/authorize
+        title: Consent Url
+        type: string
+      resources:
+        default: []
+        description: Accepted `resource` values (RFC 8707), e.g. https://api.innohassle.ru/catix/v0/mcp
+        items:
+          type: string
+        title: Resources
+        type: array
+    required:
+    - issuer
+    - consent_url
+    title: OAuth
+    type: object
   Telegram:
     additionalProperties: false
     properties:
@@ -155,6 +180,13 @@ properties:
   auth:
     $ref: '#/$defs/Authentication'
     description: Authentication settings
+  oauth:
+    anyOf:
+    - $ref: '#/$defs/OAuth'
+    - type: 'null'
+    default: null
+    description: OAuth authorization server settings; OAuth endpoints answer 404 without
+      it
   innopolis_sso:
     anyOf:
     - $ref: '#/$defs/InnopolisSSO'

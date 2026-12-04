@@ -18,6 +18,10 @@ auth:
     ssssssssssssssssssssssssssssss
     sssssssssss
     -----END PUBLIC KEY-----
+oauth:
+  issuer: http://127.0.0.1:8002
+  consent_url: https://local.innohassle.ru:3000/account/authorize
+  resources: [http://127.0.0.1:8000/mcp]
 mongo:
   uri: mongodb://onezeroeight:herewethinkbig@localhost:27017/db?authSource=admin
 telegram: null
