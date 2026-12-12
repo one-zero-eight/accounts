@@ -1,97 +1,113 @@
-from typing import Any
+"""Accounts authorizes its own endpoints without a gateway round trip."""
 
+import json
+from dataclasses import dataclass
+from typing import Annotated
+
+from beanie import PydanticObjectId
 from fastapi import Depends, HTTPException, Request
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer, SecurityScopes
-from joserfc import jwt
-from joserfc.errors import JoseError
-from joserfc.jwk import RSAKey
-from joserfc.jwt import JWTClaimsRegistry
-from pydantic import BaseModel
-from starlette import status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from src.api.dependencies import get_optional_admin_from_session
-from src.config import settings
+from src.api.dependencies import _get_uid_from_session, get_optional_admin_from_session, session_scheme
+from src.logging_ import logger
+from src.modules.api_keys.schemas import ApiScope
+from src.modules.tokens import legacy
+from src.modules.tokens.credentials import bearer_token, claims_for_key
 
-bearer_scheme = HTTPBearer(
-    scheme_name="Bearer",
-    description="Token from [InNoHassle Accounts](https://innohassle.ru/account/token), or from [#Tokens](http://127.0.0.1:8002/docs#/Tokens) if local development",
-    bearerFormat="JWT",
-    auto_error=False,  # We'll handle error manually
-)
-public_jwt_key = RSAKey.import_key(settings.auth.jwt_public_key)
+bearer = HTTPBearer(scheme_name="Bearer", description="Accounts API key", auto_error=False)
+BearerDep = Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]
+SessionDep = Annotated[str | None, Depends(session_scheme)]
 
 
-async def get_token(bearer: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)) -> str | None:
-    return bearer and bearer.credentials
+@dataclass(frozen=True)
+class Access:
+    owner: str | None = None
+
+    def allows(self, target: PydanticObjectId | list[PydanticObjectId] | None) -> bool:
+        if self.owner is None:
+            return True
+        ids = target if isinstance(target, list) else [target]
+        return bool(ids) and all(str(uid) == self.owner for uid in ids)
 
 
-async def verify_access_token(
-    security_scopes: SecurityScopes, token: str | None = Depends(get_token)
-) -> dict[str, Any]:
-    if security_scopes.scopes:
-        authenticate_value = f'Bearer scope="{security_scopes.scope_str}"'
-    else:
-        authenticate_value = "Bearer"
+@dataclass(frozen=True)
+class ServiceKey:
+    scope: ApiScope
 
-    if token is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="No credentials provided",
-            headers={"WWW-Authenticate": authenticate_value},
-        )
-    try:
-        payload = jwt.decode(token, public_jwt_key)
-        claims = payload.claims
-        JWTClaimsRegistry().validate(claims)
-        scope_string = claims.get("scope", None)
-        scopes = scope_string.split() if scope_string else []
-        for scope in security_scopes.scopes:
-            by_prefix = ["users", "sport"]
-            if scope in by_prefix:
-                # check by prefix
-                if not any(scope_.startswith(scope) for scope_ in scopes):
-                    raise HTTPException(
-                        status_code=status.HTTP_401_UNAUTHORIZED,
-                        detail=f"Not enough permissions {scope}",
-                        headers={"WWW-Authenticate": authenticate_value},
+
+@dataclass(frozen=True)
+class AdminSession:
+    pass
+
+
+@dataclass(frozen=True)
+class Accept:
+    key: ServiceKey
+    session: AdminSession | None = None
+
+    @property
+    def options(self) -> list[str]:
+        options = [f"ServiceKey({self.key.scope})"]
+        if self.session:
+            options.append("AdminSession")
+        return options
+
+    async def __call__(self, request: Request, _bearer: BearerDep, _session: SessionDep) -> Access:
+        token = bearer_token(request)
+        if token is None:
+            if self.session:
+                admin = await get_optional_admin_from_session(request)
+                if admin:
+                    logger.info(
+                        "Accounts authorization %s",
+                        json.dumps(
+                            {"sub": str(admin.id), "accepted": "AdminSession", "operation": request.scope["route"].path}
+                        ),
                     )
-                continue
-
-            if scope not in scopes:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail=f"Not enough permissions {scope}",
-                    headers={"WWW-Authenticate": authenticate_value},
-                )
-    except JoseError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Could not validate credentials",
-            headers={"WWW-Authenticate": authenticate_value},
+                    return Access()
+            raise HTTPException(401, "An Accounts credential is required", headers={"WWW-Authenticate": "Bearer"})
+        scope = self.key.scope
+        if token.startswith("inh_"):
+            claims = await claims_for_key(request, token, "accounts")
+        else:
+            claims = await legacy.exchange(request, token, "accounts", required=scope)
+        scopes = claims.get("scope", "").split()
+        if scope not in scopes:
+            raise HTTPException(403, "Insufficient scope")
+        owner = claims["act_sub"] if claims["act_sub"] != "all" else None
+        logger.info(
+            "Accounts authorization %s",
+            json.dumps(
+                {
+                    "sub": claims["sub"],
+                    "client_id": claims.get("client_id"),
+                    "act_sub": claims["act_sub"],
+                    "accepted": scope,
+                    "operation": request.scope["route"].path,
+                }
+            ),
         )
-    return claims
+        return Access(owner)
 
 
-class UsersAccess(BaseModel):
-    is_admin: bool
-    jwt_claims: dict[str, Any]
+async def current_user_id(request: Request, _session: SessionDep, _bearer: BearerDep) -> PydanticObjectId:
+    token = bearer_token(request)
+    if token is None:
+        return await _get_uid_from_session(request)
+    if token.startswith("inh_"):
+        raise HTTPException(403, "This operation requires a user")
+    claims = await legacy.exchange(request, token, "accounts")
+    if "uid" not in claims:
+        raise HTTPException(403, "This operation requires a user")
+    return PydanticObjectId(claims["uid"])
 
 
-async def verify_users_scope_or_admin(
-    request: Request,
-    security_scopes: SecurityScopes,
-    token: str | None = Depends(get_token),
-) -> UsersAccess:
-    if await get_optional_admin_from_session(request) is not None:
-        return UsersAccess(is_admin=True, jwt_claims={})
-    return UsersAccess(
-        is_admin=False,
-        jwt_claims=await verify_access_token(security_scopes, token),
-    )
-
+CurrentUserIdDep = Annotated[PydanticObjectId, Depends(current_user_id)]
+ReadUsersDep = Annotated[Access, Depends(Accept(ServiceKey(ApiScope.READ_USERS), AdminSession()))]
+ExportUsersDep = Annotated[Access, Depends(Accept(ServiceKey(ApiScope.EXPORT_USERS), AdminSession()))]
+SportScopeDep = Annotated[Access, Depends(Accept(ServiceKey(ApiScope.ISSUE_SPORT_TOKEN)))]
 
 verify_access_token_responses = {
-    401: {
-        "description": "No credentials provided OR Not enough permissions (scopes) OR Could not validate credentials"
-    },
+    401: {"description": "Missing or invalid credentials"},
+    403: {"description": "Insufficient permissions"},
 }
