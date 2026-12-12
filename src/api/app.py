@@ -6,7 +6,9 @@ from starlette.middleware.cors import CORSMiddleware
 
 import src.logging_  # noqa: F401
 from src.api import docs
+from src.api.dependencies import SESSION_COOKIE
 from src.api.lifespan import lifespan
+from src.api.openapi import configure_auth_schema
 from src.api.session import MirrorAwareSessionMiddleware
 from src.config import settings
 from src.config_schema import Environment
@@ -39,16 +41,15 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-same_site = "lax" if settings.environment == Environment.PRODUCTION else "none"
-session_cookie = "__Secure-accounts-session" if settings.environment == Environment.PRODUCTION else "accounts-session"
 app.add_middleware(
     MirrorAwareSessionMiddleware,
     secret_key=settings.auth.session_secret_key.get_secret_value(),
-    session_cookie=session_cookie,
+    session_cookie=SESSION_COOKIE,
+    legacy_path=(settings.app_root_path or "/accounts/v0") if settings.environment == Environment.PRODUCTION else None,
     max_age=14 * 24 * 60 * 60,  # 14 days, in seconds
-    path=settings.app_root_path or "/",
-    same_site=same_site,
-    https_only=True,
+    path="/",
+    same_site="lax",
+    https_only=settings.environment == Environment.PRODUCTION,
     domain=None,
 )
 
@@ -65,3 +66,10 @@ app.include_router(router_logout)
 app.include_router(router_mirror_session)
 app.include_router(router_tokens)
 app.include_router(router_rooms)
+
+from src.modules.api_keys.routes import router as router_api_keys  # noqa: E402
+from src.modules.tokens.gateway import router as router_gateway  # noqa: E402
+
+app.include_router(router_api_keys)
+app.include_router(router_gateway)
+configure_auth_schema(app)
