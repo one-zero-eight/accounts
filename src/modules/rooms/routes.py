@@ -1,6 +1,4 @@
-"""
-Generate access token for room TV.
-"""
+"""Authorize a Room TV using a device code and a room-specific API key."""
 
 import datetime
 import secrets
@@ -11,7 +9,8 @@ from pydantic import BaseModel
 from src.api import docs
 from src.api.dependencies import AdminDep
 from src.exceptions import NotEnoughPermissionsException, UserWithoutSessionException
-from src.modules.tokens.repository import TokenRepository
+from src.modules.api_keys.repository import issue_key
+from src.modules.api_keys.schemas import ApiKeyKind
 
 router = APIRouter(tags=["Rooms"])
 docs.TAGS_INFO.append({"description": __doc__, "name": str(router.tags[0])})
@@ -71,9 +70,16 @@ async def approve_device_flow(
     if code not in device_flows:
         raise HTTPException(status_code=404, detail="Device flow code not found")
 
-    token = TokenRepository.create_room_tv_token(room_id)
+    issued = await issue_key(
+        kind=ApiKeyKind.ROOM_TV,
+        sub=f"room-tv/{room_id}",
+        scopes=[],
+        issued_by=str(_user.id),
+        expires_at=datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=3650),
+        room_id=room_id,
+    )
     device_flows[code].room_id = room_id
-    device_flows[code].token = token
+    device_flows[code].token = issued.api_key
     return device_flows[code]
 
 
