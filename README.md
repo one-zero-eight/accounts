@@ -64,8 +64,8 @@ may take 30 seconds to reach the gateway cache. Already issued internal JWTs rem
 - **User:** identity is `uid` (with matching `sub`), plus email, name, Telegram identity and roles
   (`innohassle_admin`, `staff`, `student`). User-only endpoints reject service credentials.
 - **S2S:** service `sub` is an audit label, not a user ID or permission. `scope` contains only grants for the
-  requested audience. `act_sub=all` means no user; S2S profiles work only under `/s2s/`, with explicit targets.
-- **On-behalf:** explicitly enabled `bot` / `ai-tools` operations use the signed `act_sub` user and their rights.
+  requested audience. `act_sub=all` means no user; the receiving operation must explicitly accept this grant.
+- **On-behalf:** explicitly enabled `bot`, `ai-tools` and `room-booking/book-for-user` operations use the signed `act_sub` user and their rights.
   The client selects an actor at the gateway with `X-Innohassle-User-Id`, or `X-Telegram-User-Id` for bot profiles.
   Sending both headers, duplicates or invalid values is forbidden. Receivers never trust these headers for
   internal JWTs; local/development internal credentials must omit them.

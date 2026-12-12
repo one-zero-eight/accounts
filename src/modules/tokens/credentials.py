@@ -64,8 +64,12 @@ async def service_claims(
             raise HTTPException(403, "Cannot override the owner")
         uid = owner
     elif uid is not None:
-        # An actor selected by a bot must not enable an owner-only S2S operation.
-        scopes = [scope for scope in scopes if scope.endswith(("/bot", "/ai-tools"))]
+        # Delegation cannot turn an unrestricted service key into an owner-bound key.
+        scopes = [
+            scope
+            for scope in scopes
+            if scope.endswith(("/bot", "/ai-tools")) or scope == ApiScope.ROOM_BOOKING_BOOK_FOR_USER
+        ]
         if not scopes:
             raise HTTPException(403, "This credential cannot act on behalf of a user")
     claims = {"typ": "service", "sub": sub, "scope": " ".join(scopes), "act_sub": uid or "all"}

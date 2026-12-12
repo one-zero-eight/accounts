@@ -17,6 +17,7 @@ class ApiScope(StrEnum):
     SCHEDULE_ASSISTANT_S2S = "schedule-assistant/s2s"
     SCHEDULE_ASSISTANT_AI_TOOLS = "schedule-assistant/ai-tools"
     ROOM_BOOKING_S2S = "room-booking/s2s"
+    ROOM_BOOKING_BOOK_FOR_USER = "room-booking/book-for-user"
     ROOM_BOOKING_AI_TOOLS = "room-booking/ai-tools"
     EVENTS_S2S = "events/s2s"
     EVENTS_AI_TOOLS = "events/ai-tools"

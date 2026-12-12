@@ -143,6 +143,25 @@ async def test_service_issuance_requires_admin_and_actor_headers_are_checked(gat
     assert (await client.get("/internal/token?aud=clubs", headers=headers)).status_code == 403
 
 
+async def test_booking_delegation_is_separate_from_calendar_access(gateway_client):
+    client, user, _ = gateway_client
+    user.innohassle_admin = True
+    await user.save()
+    endpoint = "/internal/token?aud=room-booking"
+    for scopes in [["room-booking/s2s"], ["room-booking/book-for-user", "room-booking/s2s"]]:
+        issued = await client.post("/api-keys", json={"sub": "when2meet", "scopes": scopes})
+        headers = {"Authorization": "Bearer " + issued.json()["api_key"]}
+        response = await client.get(endpoint, headers={**headers, "X-Innohassle-User-Id": str(user.id)})
+        if "room-booking/book-for-user" not in scopes:
+            assert response.status_code == 403
+            continue
+        payload = claims(response)
+        assert payload["scope"] == "room-booking/book-for-user"
+        assert payload["act_sub"] == str(user.id)
+        assert payload["email"] == user.innopolis_sso.email
+        assert (await client.get(endpoint, headers={**headers, "X-Telegram-User-Id": "1001"})).status_code == 403
+
+
 async def test_internal_and_sport_jwts_are_not_external_credentials(gateway_client):
     client, user, _ = gateway_client
     response = await client.get("/internal/token?aud=clubs")
