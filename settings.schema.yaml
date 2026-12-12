@@ -9,14 +9,15 @@ $defs:
         description: API URL for InNoHassle Accounts
         title: Api Url
         type: string
-      api_jwt_token:
-        description: JWT token for accessing the Accounts API as a service
+      api_key:
+        description: Development API key for accessing production Accounts as its
+          owner
         format: password
-        title: Api Jwt Token
+        title: Api Key
         type: string
         writeOnly: true
     required:
-    - api_jwt_token
+    - api_key
     title: Accounts
     type: object
   Authentication:
@@ -33,17 +34,47 @@ $defs:
         title: Allowed Domains
         type: array
       jwt_private_key:
-        description: Private key for JWT. Use 'openssl genrsa -out private.pem 2048'
-          to generate keys
-        format: password
+        anyOf:
+        - format: password
+          type: string
+          writeOnly: true
+        - type: 'null'
+        default: null
+        description: Private key for Sport and legacy JWTs. Use 'openssl genrsa -out
+          private.pem 2048' to generate keys
         title: Jwt Private Key
-        type: string
-        writeOnly: true
       jwt_public_key:
-        description: Public key for JWT. Use 'openssl rsa -in private.pem -pubout
-          -out public.pem' to generate keys
+        anyOf:
+        - type: string
+        - type: 'null'
+        default: null
+        description: Public key for Sport and legacy JWTs. Use 'openssl rsa -in private.pem
+          -pubout -out public.pem' to generate keys
         title: Jwt Public Key
-        type: string
+      internal_signing_key:
+        anyOf:
+        - format: password
+          type: string
+          writeOnly: true
+        - type: 'null'
+        default: null
+        description: Production Ed25519 private PEM; never shared with services
+        title: Internal Signing Key
+      internal_signing_kid:
+        anyOf:
+        - type: string
+        - type: 'null'
+        default: null
+        description: Current production signing key ID
+        title: Internal Signing Kid
+      previous_internal_keys:
+        default: []
+        description: Public JWKs retained during signing-key rotation
+        items:
+          additionalProperties: true
+          type: object
+        title: Previous Internal Keys
+        type: array
       session_secret_key:
         description: Secret key for sessions. Use 'openssl rand -hex 32' to generate
           keys
@@ -52,8 +83,6 @@ $defs:
         type: string
         writeOnly: true
     required:
-    - jwt_private_key
-    - jwt_public_key
     - session_secret_key
     title: Authentication
     type: object
@@ -137,7 +166,6 @@ properties:
     type: string
   environment:
     $ref: '#/$defs/Environment'
-    default: development
     description: App environment
   mongo:
     $ref: '#/$defs/Mongo'
@@ -174,7 +202,7 @@ properties:
     default: null
     description: Proxy for telegram
     title: Proxy Url
-  accounts:
+  prod_accounts:
     anyOf:
     - $ref: '#/$defs/Accounts'
     - type: 'null'
@@ -186,6 +214,7 @@ properties:
     title: Schema
     type: string
 required:
+- environment
 - mongo
 - web_url
 - auth

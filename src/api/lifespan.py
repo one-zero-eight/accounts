@@ -13,6 +13,7 @@ from pymongo.errors import ConnectionFailure
 from src.config import settings
 from src.logging_ import logger
 from src.modules.telegram_update.telegram_update_job import update_telegram_info
+from src.modules.tokens.internal import InternalTokens
 from src.storages.mongo.models import document_models
 
 
@@ -37,44 +38,40 @@ async def setup_repositories() -> AsyncIOMotorClient:
         settings.mongo.uri.get_secret_value(), connectTimeoutMS=5000, serverSelectionTimeoutMS=5000
     )
 
-    # healthcheck mongo
     try:
-        with timeout(1):
-            server_info = await motor_client.server_info()
-            vesion = server_info["version"]
-            logger.info(f"Connected to MongoDB v{vesion}")
-    except ConnectionFailure as e:
-        logger.critical(f"Could not connect to MongoDB: {e}")
+        # healthcheck mongo
+        try:
+            with timeout(1):
+                server_info = await motor_client.server_info()
+                vesion = server_info["version"]
+                logger.info(f"Connected to MongoDB v{vesion}")
+        except ConnectionFailure as e:
+            logger.critical(f"Could not connect to MongoDB: {e}")
 
-    mongo_db = motor_client.get_default_database()
-    await init_beanie(database=mongo_db, document_models=document_models)
-    return motor_client
+        mongo_db = motor_client.get_default_database()
+        await init_beanie(database=mongo_db, document_models=document_models)
+        return motor_client
+    except BaseException:
+        motor_client.close()
+        raise
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Application startup
-
     motor_client = await setup_repositories()
-
-    # Start daily loop update telegram info
-    daily_task = asyncio.create_task(daily_loop_update_telegram_info())
-    if settings.proxy_url:
-        transport = httpx.AsyncHTTPTransport(proxy=settings.proxy_url)
-    else:
-        transport = None
-
-    client = httpx.AsyncClient(transport=transport, timeout=8.0, follow_redirects=True)
-    app.state.client = client
-
-    yield
-
-    await client.aclose()
-
-    # Application shutdown
-    daily_task.cancel()
     try:
-        await daily_task
-    except asyncio.CancelledError:
-        pass
-    motor_client.close()
+        await InternalTokens.initialize()
+        transport = httpx.AsyncHTTPTransport(proxy=settings.proxy_url) if settings.proxy_url else None
+        async with httpx.AsyncClient(transport=transport, timeout=8.0, follow_redirects=True) as client:
+            app.state.client = client
+            daily_task = asyncio.create_task(daily_loop_update_telegram_info())
+            try:
+                yield
+            finally:
+                daily_task.cancel()
+                try:
+                    await daily_task
+                except asyncio.CancelledError:
+                    pass
+    finally:
+        motor_client.close()

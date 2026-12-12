@@ -2,7 +2,7 @@ from enum import StrEnum
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, SecretStr
+from pydantic import BaseModel, ConfigDict, SecretStr, field_validator, model_validator
 
 
 class Environment(StrEnum):
@@ -12,7 +12,7 @@ class Environment(StrEnum):
 
 
 class SettingsEntityModel(BaseModel):
-    model_config = ConfigDict(use_attribute_docstrings=True, extra="forbid")
+    model_config = ConfigDict(use_attribute_docstrings=True, extra="forbid", hide_input_in_errors=True)
 
 
 class InnopolisSSO(SettingsEntityModel):
@@ -40,17 +40,30 @@ class Accounts(SettingsEntityModel):
 
     api_url: str = "https://api.innohassle.ru/accounts/v0"
     "API URL for InNoHassle Accounts"
-    api_jwt_token: SecretStr
-    "JWT token for accessing the Accounts API as a service"
+    api_key: SecretStr
+    "Development API key for accessing production Accounts as its owner"
+
+    @field_validator("api_key")
+    @classmethod
+    def require_development_key(cls, value: SecretStr) -> SecretStr:
+        if not value.get_secret_value().startswith("inh_svc_dev_"):
+            raise ValueError("prod_accounts requires a development API key bound to its owner")
+        return value
 
 
 class Authentication(SettingsEntityModel):
     allowed_domains: list[str] = ["localhost", "127.0.0.1", "0.0.0.0"]
     "Allowed domains for redirecting after authentication"
-    jwt_private_key: SecretStr
-    "Private key for JWT. Use 'openssl genrsa -out private.pem 2048' to generate keys"
-    jwt_public_key: str
-    "Public key for JWT. Use 'openssl rsa -in private.pem -pubout -out public.pem' to generate keys"
+    jwt_private_key: SecretStr | None = None
+    "Private key for Sport and legacy JWTs. Use 'openssl genrsa -out private.pem 2048' to generate keys"
+    jwt_public_key: str | None = None
+    "Public key for Sport and legacy JWTs. Use 'openssl rsa -in private.pem -pubout -out public.pem' to generate keys"
+    internal_signing_key: SecretStr | None = None
+    "Production Ed25519 private PEM; never shared with services"
+    internal_signing_kid: str | None = None
+    "Current production signing key ID"
+    previous_internal_keys: list[dict] = []
+    "Public JWKs retained during signing-key rotation"
     session_secret_key: SecretStr
     "Secret key for sessions. Use 'openssl rand -hex 32' to generate keys"
 
@@ -67,7 +80,7 @@ class Settings(SettingsEntityModel):
 
     app_root_path: str = ""
     "Prefix for the API path (e.g. '/api/v0')"
-    environment: Environment = Environment.DEVELOPMENT
+    environment: Environment
     "App environment"
     mongo: Mongo
     "MongoDB settings"
@@ -83,8 +96,21 @@ class Settings(SettingsEntityModel):
     "Telegram settings"
     proxy_url: str | None = None
     "Proxy for telegram"
-    accounts: Accounts | None = None
+    prod_accounts: Accounts | None = None
     "Use production InNoHassle Accounts API for authentication in local development"
+
+    @model_validator(mode="after")
+    def require_production_keys(self) -> "Settings":
+        if bool(self.auth.jwt_private_key) != bool(self.auth.jwt_public_key):
+            raise ValueError("Configure both RS256 keys, or let development Accounts generate both")
+        if bool(self.auth.internal_signing_key) != bool(self.auth.internal_signing_kid):
+            raise ValueError("Configure both the internal signing key and its kid")
+        if self.environment == Environment.PRODUCTION:
+            if not self.auth.internal_signing_key or not self.auth.internal_signing_kid:
+                raise ValueError("Production requires an internal Ed25519 key and kid")
+            if not self.auth.jwt_private_key or not self.auth.jwt_public_key:
+                raise ValueError("Sport and legacy credentials require RSA keys in production")
+        return self
 
     @classmethod
     def from_yaml(cls, path: Path) -> "Settings":
@@ -92,7 +118,7 @@ class Settings(SettingsEntityModel):
             yaml_config: dict = yaml.safe_load(f)
             yaml_config.pop("$schema", None)
 
-        return cls.parse_obj(yaml_config)
+        return cls.model_validate(yaml_config)
 
     @classmethod
     def save_schema(cls, path: Path) -> None:
