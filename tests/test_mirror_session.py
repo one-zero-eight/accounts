@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -11,11 +11,19 @@ from starlette.routing import Route
 
 from src.api.dependencies import _get_user
 from src.api.session import MIRROR_SESSION_KEY, MirrorAwareSessionMiddleware
+from src.modules.api_keys.models import MirrorTransfer
+from src.modules.api_keys.repository import key_digest
 from src.modules.mirror_session import router as mirror_session_router
+from src.modules.tokens.mirror import consume_transfer, create_transfer
 from src.modules.tokens.repository import TokenRepository
 from src.modules.users.repository import user_repository
 
 pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture(autouse=True)
+async def mirror_database(database):
+    yield
 
 
 @pytest.fixture
@@ -179,18 +187,17 @@ async def test_transfer_token_of_a_deleted_user_does_not_open_a_session(app):
     assert response.status_code == 401
 
 
-def test_access_token_is_not_accepted_as_a_transfer_token(user):
-    transfer_token = TokenRepository.create_mirror_transfer_token(user)
-    access_token = TokenRepository.create_user_access_token(user)
+async def test_access_token_is_not_accepted_as_a_transfer_token(user):
+    transfer_token = await create_transfer(str(user.id))
+    access_token = TokenRepository.create_sport_user_access_token("test@example.org")
+    assert await consume_transfer(transfer_token) == str(user.id)
+    assert await consume_transfer(transfer_token) is None
+    assert await consume_transfer(access_token) is None
 
-    assert TokenRepository.verify_mirror_transfer_token(transfer_token) == str(user.id)
-    assert TokenRepository.verify_mirror_transfer_token(access_token) is None
 
-
-def test_expired_transfer_token_is_rejected(user):
-    expired_token = TokenRepository._create_token(
-        data={"uid": str(user.id)},
-        expires_delta=timedelta(seconds=-1),
-        aud=TokenRepository.MIRROR_TRANSFER_AUD,
+async def test_expired_transfer_token_is_rejected(user):
+    expired_token = await create_transfer(str(user.id))
+    await MirrorTransfer.find_one(MirrorTransfer.code_hash == key_digest(expired_token)).update(
+        {"$set": {"expires_at": datetime.now(UTC) - timedelta(seconds=1)}}
     )
-    assert TokenRepository.verify_mirror_transfer_token(expired_token) is None
+    assert await consume_transfer(expired_token) is None
