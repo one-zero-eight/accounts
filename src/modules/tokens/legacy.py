@@ -81,7 +81,7 @@ async def exchange(request: Request, token: str, aud: str, *, required: ApiScope
             or {"uid", "scope", "sub"} & payload.keys()
         ):
             raise HTTPException(403, "Invalid Room TV credential")
-        result = {"room_id": room}
+        result = {"typ": "tv", "room_id": room}
         subject = f"room-tv/{room}"
     elif "aud" in payload:
         raise HTTPException(403, "Unexpected legacy audience")
@@ -99,7 +99,7 @@ async def exchange(request: Request, token: str, aud: str, *, required: ApiScope
         if user is None:
             raise HTTPException(401, "User no longer exists")
         subject = uid
-        result = {"uid": uid, "sub": uid, **actor_claims(user)}
+        result = {"typ": "user", "uid": uid, "sub": uid, **actor_claims(user)}
     else:
         subject = payload.get("sub")
         scope = payload.get("scope")

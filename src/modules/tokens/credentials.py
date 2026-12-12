@@ -68,7 +68,7 @@ async def service_claims(
         scopes = [scope for scope in scopes if scope.endswith(("/bot", "/ai-tools"))]
         if not scopes:
             raise HTTPException(403, "This credential cannot act on behalf of a user")
-    claims = {"sub": sub, "scope": " ".join(scopes), "act_sub": uid or "all"}
+    claims = {"typ": "service", "sub": sub, "scope": " ".join(scopes), "act_sub": uid or "all"}
     if client_id:
         claims["client_id"] = client_id
     if uid is not None:
@@ -88,7 +88,7 @@ async def claims_for_key(request: Request, token: str, aud: str, *, development:
         reject_actor_headers(request)
         if aud != "room-booking" or not key.room_id:
             raise HTTPException(403, "Room TV keys authorize only Room Booking")
-        return {"room_id": key.room_id, "client_id": str(key.id)}
+        return {"typ": "tv", "room_id": key.room_id, "client_id": str(key.id)}
     owner = None
     if key.kind == ApiKeyKind.DEVELOPMENT:
         if not key.act_sub or key.act_sub != key.issued_by:

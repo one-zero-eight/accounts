@@ -25,7 +25,7 @@ async def session_claims(request: Request, *, original_method: str) -> dict | No
     user = await user_repository.read(user_id)
     if user is None:
         raise HTTPException(401, "User no longer exists")
-    return {"sub": str(user.id), "uid": str(user.id), **actor_claims(user)}
+    return {"typ": "user", "sub": str(user.id), "uid": str(user.id), **actor_claims(user)}
 
 
 @router.get("/.well-known/internal-jwks.json")

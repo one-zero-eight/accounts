@@ -60,6 +60,7 @@ async def test_development_key_is_bound_to_session_without_roles(gateway_client)
     assert stored.act_sub == str(user.id)
     response = await client.get("/internal/token?aud=music-room", headers={"Authorization": f"Bearer {key}"})
     payload = claims(response)
+    assert payload["typ"] == "service"
     assert payload["act_sub"] == str(user.id)
     assert payload["sub"] == "developer"
     assert payload["scope"].split() == ["music-room/s2s", "music-room/bot", "music-room/ai-tools"]
@@ -145,6 +146,7 @@ async def test_service_issuance_requires_admin_and_actor_headers_are_checked(gat
 async def test_internal_and_sport_jwts_are_not_external_credentials(gateway_client):
     client, user, _ = gateway_client
     response = await client.get("/internal/token?aud=clubs")
+    assert claims(response)["typ"] == "user"
     assert claims(response)["uid"] == str(user.id)
     for credential in (
         response.headers["X-Internal-Authorization"],
@@ -289,6 +291,7 @@ async def test_service_and_tv_keys_cannot_mint_development_jwts(gateway_client):
         assert (await client.post("/dev/internal-token?aud=room-booking", headers=headers)).status_code == 403
         payload = claims(await client.get("/internal/token?aud=room-booking", headers=headers))
         if kind == ApiKeyKind.ROOM_TV:
+            assert payload["typ"] == "tv"
             assert payload["room_id"] == "3.1"
             assert not {"scope", "sub", "act_sub", "uid"}.intersection(payload)
             assert (await client.get("/internal/token?aud=clubs", headers=headers)).status_code == 403
