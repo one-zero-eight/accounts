@@ -1,0 +1,39 @@
+# Start explicitly before pytest; tests never launch Docker or service containers themselves.
+services:
+  backend:
+    image: python@sha256:612257d84643cd0004760235eac1b33ca0b4b7d45910a9644033020e9a316487 # 3.14-alpine
+    command: [python, /backend.py]
+    volumes:
+      - ./backend.py:/backend.py:ro
+    ports:
+      - "127.0.0.1:18982:8000"
+    networks:
+      default:
+        aliases:
+          - accounts-api
+          - music-room-bot
+          - maps-api
+          - clubs-api
+          - student-affairs-api
+          - board-games-api
+          - timer-api
+          - when2meet-api
+          - events-api
+          - tabletennis-api
+          - guard-api
+          - forms-api
+          - room-booking-api
+          - schedule-api
+          - schedule-assistant-api
+          - music-room-api
+          - printers-api
+  gateway:
+    image: docker.angie.software/angie@sha256:5e0cffc7863bdf9562db301c114f0a8cba21c3727854aa22c822d0fc7bf6dea4 # 1.12.4
+    ports:
+      - "127.0.0.1:18980:80"
+      - "127.0.0.1:18981:8080" # test-only: assert that both listeners have identical authorization
+    volumes:
+      - ../../gateway/angie.conf:/etc/angie/angie.conf:ro
+      - ../../gateway:/etc/angie/gateway:ro
+    tmpfs:
+      - /var/cache/angie

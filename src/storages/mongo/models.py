@@ -1,5 +1,6 @@
 from pydantic import BaseModel
 
+from src.modules.api_keys.models import ApiKey, MirrorTransfer, SigningKey
 from src.modules.providers.innopolis.schemas import UserInfoFromSSO
 from src.modules.providers.telegram.schemas import TelegramWidgetData
 from src.modules.telegram_update.schemas import TelegramUpdateData
@@ -27,4 +28,4 @@ class User(UserSchema, CustomDocument):
     pass
 
 
-document_models = [User]
+document_models = [User, ApiKey, SigningKey, MirrorTransfer]

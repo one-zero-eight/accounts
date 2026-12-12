@@ -1,0 +1,33 @@
+# Applied only to the included Monorepo service stack, retaining its own build/settings paths.
+# APIs remain Docker-internal when served by the Accounts-owned gateway.
+services:
+  maps-api:
+    ports: !reset []
+  clubs-api:
+    ports: !reset []
+  student-affairs-api:
+    ports: !reset []
+  board-games-api:
+    ports: !reset []
+  timer-api:
+    ports: !reset []
+  when2meet-api:
+    ports: !reset []
+  events-api:
+    ports: !reset []
+  tabletennis-api:
+    ports: !reset []
+  guard-api:
+    ports: !reset []
+  forms-api:
+    ports: !reset []
+  room-booking-api:
+    ports: !reset []
+  schedule-api:
+    ports: !reset []
+  schedule-assistant-api:
+    ports: !reset []
+  music-room-api:
+    ports: !reset []
+  printers-api:
+    ports: !reset []

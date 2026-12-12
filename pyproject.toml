@@ -25,6 +25,7 @@ dependencies = [
     "rapidfuzz>=3.14.5",
     "ruff>=0.15.12",
     "uvicorn>=0.46.0",
+    "cachetools>=5.5.2",
 ]
 
 [tool.pytest.ini_options]

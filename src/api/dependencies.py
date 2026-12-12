@@ -1,19 +1,45 @@
 __all__ = ["UserIdDep", "OptionalUserIdDep", "UserDep", "AdminDep", "is_impersonating"]
 
+import re
 import time
 from typing import Annotated
 
 from beanie import PydanticObjectId
-from fastapi import Depends, Request
+from fastapi import Depends, HTTPException, Request
+from fastapi.security import APIKeyCookie
 
+from src.config import Environment, settings
 from src.exceptions import NotEnoughPermissionsException, UserWithoutSessionException
+from src.modules.tokens.credentials import reject_actor_headers
 from src.modules.users.repository import user_repository
 from src.storages.mongo.models import User
 
 IMPERSONATE_MAX_AGE_SEC = 4 * 60 * 60  # 4 hours
 
 
-async def _get_uid_from_session(request: Request) -> PydanticObjectId:
+SESSION_COOKIE = "__Host-inh-session" if settings.environment == Environment.PRODUCTION else "inh-session"
+session_scheme = APIKeyCookie(name=SESSION_COOKIE, scheme_name="Session", auto_error=False)
+
+
+def require_origin(request: Request, method: str) -> None:
+    if method.upper() not in {"POST", "PATCH", "PUT", "DELETE"}:
+        return
+    origins = request.headers.getlist("Origin")
+    if len(origins) != 1 or not re.fullmatch(settings.cors_allow_origins_regex, origins[0]):
+        raise HTTPException(403, "Origin is not allowed")
+
+
+def check_session_request(request: Request) -> None:
+    if "Authorization" in request.headers:
+        raise HTTPException(403, "This operation requires a browser session")
+    reject_actor_headers(request)
+    require_origin(request, request.method)
+
+
+async def _get_uid_from_session(
+    request: Request, _: Annotated[str | None, Depends(session_scheme)] = None
+) -> PydanticObjectId:
+    check_session_request(request)
     uid = await _get_optional_uid_from_session(request)
     if uid is None:
         raise UserWithoutSessionException()
@@ -32,7 +58,7 @@ async def _get_optional_uid_from_session(request: Request) -> PydanticObjectId |
             uid = PydanticObjectId(impersonate_uid)
             if await user_repository.exists(uid):
                 return uid
-        except Exception:
+        except (ValueError, TypeError):
             pass
         request.session.pop("impersonate_uid", None)
         request.session.pop("impersonate_until", None)
@@ -40,7 +66,11 @@ async def _get_optional_uid_from_session(request: Request) -> PydanticObjectId |
     uid = request.session.get("uid")
     if uid is None:
         return None
-    uid = PydanticObjectId(uid)
+    try:
+        uid = PydanticObjectId(uid)
+    except (ValueError, TypeError) as error:
+        request.session.clear()
+        raise UserWithoutSessionException() from error
     exists = await user_repository.exists(uid)
     if not exists:
         request.session.clear()
@@ -49,8 +79,7 @@ async def _get_optional_uid_from_session(request: Request) -> PydanticObjectId |
     return uid
 
 
-async def _get_user(request: Request) -> User:
-    user_id = await _get_uid_from_session(request)
+async def _get_user(user_id: Annotated[PydanticObjectId, Depends(_get_uid_from_session)]) -> User:
     user = await user_repository.read(user_id)
     if user is None:
         raise UserWithoutSessionException()
@@ -64,6 +93,7 @@ async def _get_admin_dep(user: User = Depends(_get_user)) -> User:
 
 
 async def get_optional_admin_from_session(request: Request) -> User | None:
+    check_session_request(request)
     uid = await _get_optional_uid_from_session(request)
     if uid is None:
         return None
@@ -73,7 +103,12 @@ async def get_optional_admin_from_session(request: Request) -> User | None:
     return user
 
 
+async def optional_session_user(request: Request) -> PydanticObjectId | None:
+    check_session_request(request)
+    return await _get_optional_uid_from_session(request)
+
+
 UserIdDep = Annotated[PydanticObjectId, Depends(_get_uid_from_session)]
-OptionalUserIdDep = Annotated[PydanticObjectId | None, Depends(_get_optional_uid_from_session, use_cache=False)]
+OptionalUserIdDep = Annotated[PydanticObjectId | None, Depends(optional_session_user)]
 UserDep = Annotated[User, Depends(_get_user)]
 AdminDep = Annotated[User, Depends(_get_admin_dep)]

@@ -1,0 +1,33 @@
+# Combined local gateway stack, owned by Accounts (Compose >= 5.3.0).
+# MONOREPO_DIR=../monorepo docker compose -f docker-compose.gateway.yaml --profile gateway up --build
+# This is standalone: do not merge it with the local-only docker-compose.yaml.
+include:
+  - path:
+      - "${MONOREPO_DIR:-../monorepo}/docker-compose.yaml"
+      - ./gateway/monorepo.compose.yaml
+    project_directory: "${MONOREPO_DIR:-../monorepo}"
+
+services:
+  gateway:
+    image: docker.angie.software/angie@sha256:5e0cffc7863bdf9562db301c114f0a8cba21c3727854aa22c822d0fc7bf6dea4 # 1.12.4
+    profiles: [gateway]
+    ports:
+      - "127.0.0.1:8088:80"
+    expose: [8080]
+    volumes:
+      - "./gateway/angie.conf:/etc/angie/angie.conf:ro"
+      - "./gateway:/etc/angie/gateway:ro"
+    tmpfs:
+      - /var/cache/angie
+    depends_on:
+      accounts-api:
+        condition: service_started
+
+  accounts-api:
+    build: .
+    profiles: [gateway]
+    volumes:
+      - "${ACCOUNTS_SETTINGS_PATH:-./settings.yaml}:/app/settings.yaml:ro"
+    depends_on:
+      mongodb:
+        condition: service_healthy

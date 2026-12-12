@@ -2,16 +2,19 @@
 User data and linking users with event groups.
 """
 
-from typing import Annotated
-
 import httpx
 from beanie import PydanticObjectId
-from fastapi import APIRouter, Body, Depends, Query, Request, Response, Security
+from fastapi import APIRouter, Body, Query, Request, Response
 
 from src.api import docs
-from src.api.dependencies import AdminDep, UserIdDep
+from src.api.dependencies import AdminDep
 from src.exceptions import NotEnoughPermissionsException, ObjectNotFound, UserWithoutSessionException
-from src.modules.tokens.dependencies import UsersAccess, verify_access_token_responses, verify_users_scope_or_admin
+from src.modules.tokens.dependencies import (
+    CurrentUserIdDep,
+    ExportUsersDep,
+    ReadUsersDep,
+    verify_access_token_responses,
+)
 from src.modules.users.repository import user_repository
 from src.modules.users.schemas import BulkExportUser, UpdateUserPreferences, ViewUser, view_from_user
 
@@ -19,15 +22,11 @@ router = APIRouter(prefix="/users", tags=["Users"])
 docs.TAGS_INFO.append({"description": __doc__, "name": str(router.tags[0])})
 
 
-UsersScopeOrAdminDep = Annotated[UsersAccess, Security(verify_users_scope_or_admin, scopes=["users"])]
-MyUniOrAdminDep = Annotated[UsersAccess, Depends(verify_users_scope_or_admin)]
-
-
 @router.get(
     "/me",
     responses={200: {"description": "Current user info"}, **UserWithoutSessionException.responses},
 )
-async def get_me(user_id: UserIdDep, request: Request) -> ViewUser:
+async def get_me(user_id: CurrentUserIdDep, request: Request) -> ViewUser:
     """
     Get current user info if authenticated
     """
@@ -43,7 +42,9 @@ async def get_me(user_id: UserIdDep, request: Request) -> ViewUser:
     "/me/preferences",
     responses={200: {"description": "Updated current user info"}, **UserWithoutSessionException.responses},
 )
-async def update_my_preferences(preferences: UpdateUserPreferences, user_id: UserIdDep, request: Request) -> ViewUser:
+async def update_my_preferences(
+    preferences: UpdateUserPreferences, user_id: CurrentUserIdDep, request: Request
+) -> ViewUser:
     """
     Partially update current user's preferences.
     """
@@ -63,7 +64,7 @@ async def update_my_preferences(preferences: UpdateUserPreferences, user_id: Use
         **ObjectNotFound.responses,
     },
 )
-async def get_avatar(user_id: UserIdDep, request: Request) -> Response:
+async def get_avatar(user_id: CurrentUserIdDep, request: Request) -> Response:
     """
     Get current user's Telegram avatar. We proxy the request through our server
     because Telegram CDN URLs may be blocked in some networks.
@@ -115,28 +116,6 @@ async def get_hint_on_type(_: AdminDep, query: str = Query(min_length=3)) -> lis
     return [view_from_user(u, include_update_data=False) for u in users]
 
 
-def allowed_user_id_for_jwt_claims(
-    user_id: PydanticObjectId | list[PydanticObjectId] | None, access: UsersAccess
-) -> bool:
-    if access.is_admin:
-        return True
-
-    jwt_claims = access.jwt_claims
-    scope_string = jwt_claims.get("scope", "")
-    scopes = scope_string.split() if scope_string else []
-    users_scopes = [scope for scope in scopes if scope.startswith("users")]
-    if "users" in users_scopes:  # wildcard
-        return True
-
-    if user_id:
-        if isinstance(user_id, PydanticObjectId):
-            return f"users:{user_id}" in users_scopes
-        elif isinstance(user_id, list):
-            return all(f"users:{user_id_item}" in users_scopes for user_id_item in user_id)
-
-    return False
-
-
 @router.get(
     "/bulk-export-for-my-uni",
     responses={
@@ -145,24 +124,33 @@ def allowed_user_id_for_jwt_claims(
         **verify_access_token_responses,
     },
 )
-async def bulk_export_for_my_uni(access: MyUniOrAdminDep) -> list[BulkExportUser]:
-    if access.is_admin or "my-uni" in (access.jwt_claims.get("scope") or "").split():
+async def bulk_export_for_my_uni(access: ExportUsersDep) -> list[BulkExportUser]:
+    if access.owner is None:
         return await user_repository.read_all_for_my_uni_export()
-
-    raise NotEnoughPermissionsException('Only admins and tokens with scope="my-uni" can export users')
+    user = await user_repository.read(PydanticObjectId(access.owner))
+    if user is None:
+        return []
+    view = view_from_user(user)
+    return [
+        BulkExportUser(
+            email=view.innopolis_info.email if view.innopolis_info else None,
+            telegram_id=view.telegram_info.id if view.telegram_info else None,
+            telegram_alias=view.telegram_info.username if view.telegram_info else None,
+        )
+    ]
 
 
 @router.get(
     "/by-telegram-id/{telegram_id}",
     responses={200: {"description": "User info"}, **ObjectNotFound.responses, **verify_access_token_responses},
 )
-async def get_user_by_telegram_id(telegram_id: int, access: UsersScopeOrAdminDep) -> ViewUser:
+async def get_user_by_telegram_id(telegram_id: int, access: ReadUsersDep) -> ViewUser:
     """
     Get user by telegram id
     """
 
     user = await user_repository.read_by_telegram_id(telegram_id)
-    if user is None or not allowed_user_id_for_jwt_claims(user.id, access):
+    if user is None or not access.allows(user.id):
         raise ObjectNotFound("User not found")
 
     return view_from_user(user)
@@ -178,12 +166,12 @@ async def get_user_by_telegram_id(telegram_id: int, access: UsersScopeOrAdminDep
     },
 )
 async def get_bulk_users_by_id(
-    access: UsersScopeOrAdminDep, user_ids: list[PydanticObjectId] = Body(min_items=1)
+    access: ReadUsersDep, user_ids: list[PydanticObjectId] = Body(min_items=1)
 ) -> dict[PydanticObjectId, ViewUser | None]:
     """
     Get user by id
     """
-    if not allowed_user_id_for_jwt_claims(user_ids, access):
+    if not access.allows(user_ids):
         raise NotEnoughPermissionsException("Not enough permissions")
 
     users = await user_repository.read_bulk(user_ids)
@@ -198,11 +186,11 @@ async def get_bulk_users_by_id(
         **verify_access_token_responses,
     },
 )
-async def get_user_by_id(user_id: PydanticObjectId, access: UsersScopeOrAdminDep) -> ViewUser:
+async def get_user_by_id(user_id: PydanticObjectId, access: ReadUsersDep) -> ViewUser:
     """
     Get user by id
     """
-    if not allowed_user_id_for_jwt_claims(user_id, access):
+    if not access.allows(user_id):
         raise ObjectNotFound("User not found because of insufficient permissions")
     user = await user_repository.read(user_id)
     if user is None:
@@ -220,7 +208,7 @@ async def get_user_by_id(user_id: PydanticObjectId, access: UsersScopeOrAdminDep
     },
 )
 async def get_bulk_users_by_innomail(
-    access: UsersScopeOrAdminDep, emails: list[str] = Body(min_length=1)
+    access: ReadUsersDep, emails: list[str] = Body(min_length=1)
 ) -> dict[str, ViewUser | None]:
     """
     Get users by email
@@ -228,7 +216,7 @@ async def get_bulk_users_by_innomail(
 
     users = await user_repository.read_by_innomail_bulk(emails)
     user_ids = [user.id for user in users.values() if user is not None]
-    if not allowed_user_id_for_jwt_claims(user_ids, access):
+    if not access.allows(user_ids):
         raise NotEnoughPermissionsException("Not enough permissions")
     return {email: view_from_user(user, include_update_data=False) if user else None for email, user in users.items()}
 
@@ -241,11 +229,11 @@ async def get_bulk_users_by_innomail(
         **verify_access_token_responses,
     },
 )
-async def get_user_by_innomail(email: str, access: UsersScopeOrAdminDep) -> ViewUser:
+async def get_user_by_innomail(email: str, access: ReadUsersDep) -> ViewUser:
     """
     Get user by email
     """
     user = await user_repository.read_by_innomail(email)
-    if user is None or not allowed_user_id_for_jwt_claims(user.id, access):
+    if user is None or not access.allows(user.id):
         raise ObjectNotFound("User not found")
     return view_from_user(user)

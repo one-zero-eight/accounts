@@ -1,27 +1,124 @@
-# This file should be synced with monorepo `src/inh_accounts_sdk.py` (shared client surface).
-# Keep inh_accounts_jwks.json in sync with /.well-known/jwks.json (public keys only).
+"""Accounts API and internal token verification."""
 
-import datetime
+import asyncio
+import datetime as dtm
+import hashlib
 import json
 import logging
+import re
+import tempfile
+import time as tm
+from collections import defaultdict
 from pathlib import Path
-from typing import Any
+from urllib.parse import urlparse
 
 import httpx
-from joserfc import jwt
-from joserfc.errors import JoseError
-from joserfc.jwk import RSAKey
+from cachetools import TTLCache
+from joserfc import jws, jwt
+from joserfc.errors import InvalidKeyIdError, JoseError
+from joserfc.jwk import KeySet, KeySetSerialization, OKPKey
 from joserfc.jwt import JWTClaimsRegistry
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, SecretStr
 
-from src.config import settings
+# Keep this single-file SDK usable outside Monorepo.
+ACCOUNTS_ID_PATTERN = r"[0-9a-f]{24}"
 
-_FALLBACK_JWKS_PATH = Path(__file__).resolve().with_name("inh_accounts_jwks.json")
+
+class UserClaims(BaseModel):
+    uid: str
+    email: str
+    name: str | None = None
+    telegram_id: int | None = None
+    telegram_username: str | None = None
+    roles: list[str] = Field(default_factory=list)
 
 
-def _load_committed_jwks() -> dict[str, Any]:
-    with open(_FALLBACK_JWKS_PATH, encoding="utf-8") as f:
-        return json.load(f)
+class ServiceClaims(BaseModel):
+    sub: str
+    client_id: str | None = None
+    scope: str
+    act_sub: str
+    actor: UserClaims | None = None
+
+    @property
+    def scopes(self) -> set[str]:
+        return set(self.scope.split())
+
+
+class TvClaims(BaseModel):
+    room_id: str = Field(min_length=1)
+    client_id: str | None = None
+
+
+type Claims = UserClaims | ServiceClaims | TvClaims
+
+
+def parse_claims(payload: dict, audience: str) -> Claims | None:
+    if "actor" in payload:
+        return None  # The actor is signed as flat fields, never as a nested object.
+    match payload.get("typ"):
+        case "tv":
+            if audience != "room-booking" or {"uid", "sub", "scope", "act_sub"} & payload.keys():
+                return None
+            return TvClaims.model_validate(payload, strict=True)
+        case "user":
+            if {"room_id", "scope", "act_sub"} & payload.keys() or payload.get("sub") != payload.get("uid"):
+                return None
+            user = UserClaims.model_validate(payload, strict=True)
+            return user if re.fullmatch(ACCOUNTS_ID_PATTERN, user.uid) else None
+        case "service":
+            if "room_id" in payload or "uid" in payload:
+                return None
+            return parse_service_claims(payload, audience)
+        case _:
+            return None
+
+
+def parse_service_claims(payload: dict, audience: str) -> ServiceClaims | None:
+    service = ServiceClaims.model_validate(payload, strict=True)
+    if not service.sub.strip() or re.fullmatch(ACCOUNTS_ID_PATTERN, service.sub, re.IGNORECASE):
+        return None
+    if not service.scopes or any(not scope.startswith(audience + "/") or ":" in scope for scope in service.scopes):
+        return None
+    if service.act_sub != "all":
+        if not re.fullmatch(ACCOUNTS_ID_PATTERN, service.act_sub):
+            return None
+        service.actor = UserClaims.model_validate({**payload, "uid": service.act_sub}, strict=True)
+    return service
+
+
+_USER_CACHE_TTL_SECONDS = 300
+_USER_CACHE_MAXSIZE = 1024
+DEV_JWKS_PATH = Path(__file__).with_name("inh_accounts_dev_jwks.json")
+
+
+OFFICIAL_ACCOUNTS_HOSTS = frozenset({"api.innohassle.ru", "p.inh.tatar"})
+
+
+class VerificationKeysUnavailableError(Exception):
+    """Accounts could not provide signing keys during rotation."""
+
+
+def _cached_token(path: Path) -> str | None:
+    if not path.exists():
+        return None
+    token = path.read_text()
+    payload = jws.extract_compact(token.encode()).payload
+    if payload and json.loads(payload)["exp"] > tm.time() + 60:
+        return token
+    return None
+
+
+def _save_token(path: Path, token: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(token)
+            stream.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 class TelegramInfo(BaseModel):
@@ -30,7 +127,7 @@ class TelegramInfo(BaseModel):
     last_name: str | None = None
     username: str | None = None
     photo_url: str | None = None
-    updated_at: datetime.datetime
+    updated_at: dtm.datetime
 
 
 class InnopolisInfo(BaseModel):
@@ -39,12 +136,7 @@ class InnopolisInfo(BaseModel):
     is_student: bool = False
     is_staff: bool = False
     is_college: bool = False
-    updated_at: datetime.datetime
-
-
-class UserPreferences(BaseModel):
-    dorm_building: int | None = None
-    dorm_floor: int | None = None
+    updated_at: dtm.datetime
 
 
 class UserSchema(BaseModel):
@@ -52,97 +144,210 @@ class UserSchema(BaseModel):
     innopolis_info: InnopolisInfo
     telegram_info: TelegramInfo | None = None
     innohassle_admin: bool = False
-    preferences: UserPreferences
 
-
-class UserTokenData(BaseModel):
-    innohassle_id: str
-    "InNoHassle Accounts ID"
-    email: str
-    "Innopolis email (@innopolis.university or @innopolis.ru)"
-    telegram_id: int | None = None
-    "User's Telegram ID connected to InNoHassle Accounts"
+    def user_claims(self) -> UserClaims:
+        info, telegram = self.innopolis_info, self.telegram_info
+        return UserClaims(
+            uid=self.id,
+            email=info.email,
+            name=info.name,
+            telegram_id=telegram.id if telegram else None,
+            telegram_username=telegram.username if telegram else None,
+            roles=[
+                role
+                for role, enabled in (
+                    ("innohassle_admin", self.innohassle_admin),
+                    ("staff", info.is_staff),
+                    ("student", info.is_student),
+                    ("college", info.is_college),
+                )
+                if enabled
+            ],
+        )
 
 
 class InNoHassleAccounts:
-    api_url: str
-    api_jwt_token: str | None
-    PUBLIC_KID = "public"
-    key_set: dict[str, Any] | None = None
-
     def __init__(
         self,
+        *,
+        service_name: str,
+        environment: str,
         api_url: str = "https://api.innohassle.ru/accounts/v0",
-        api_jwt_token: str | None = None,
+        api_key: str | SecretStr | None = None,
+        local_signing_key: str | SecretStr | None = None,
+        logger: logging.Logger | None = None,
     ):
-        self.api_url = api_url
-        self.api_jwt_token = api_jwt_token
-        if self.api_jwt_token is None:
-            logging.warning(
-                "API JWT token is not set, you will not be able to call service endpoints that require authorization"
-            )
+        if environment not in {"production", "development", "testing"}:
+            raise ValueError("Unknown environment")
+        if environment == "production" and local_signing_key is not None:
+            raise ValueError("Local signing keys are forbidden in production")
+        self.service_name = service_name
+        self.environment = environment
+        self.api_url = api_url.rstrip("/")
+        self.api_key = api_key
+        self.logger = logger or logging.getLogger(__name__)
+        self.key_set: KeySetSerialization | None = None
+        value = local_signing_key.get_secret_value() if isinstance(local_signing_key, SecretStr) else local_signing_key
+        self.local_key = OKPKey.import_key(value).as_dict(private=False, kid="local") if value else None
+        self._http: httpx.AsyncClient | None = None
+        self._last_key_refresh = float("-inf")
+        self._refresh_lock = asyncio.Lock()
+        self._refresh_failed = False
+        self._token_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._user_cache = TTLCache(
+            maxsize=_USER_CACHE_MAXSIZE, ttl=_USER_CACHE_TTL_SECONDS, timer=self._user_cache_time
+        )
+        self._pending_user_requests: dict[str, asyncio.Task[UserSchema | None]] = {}
 
-    async def update_key_set(self):
+    def api_key_value(self) -> str | None:
+        return self.api_key.get_secret_value() if isinstance(self.api_key, SecretStr) else self.api_key
+
+    def _ensure_http_client(self) -> httpx.AsyncClient:
+        if self._http is None:
+            key = self.api_key_value()
+            self._http = httpx.AsyncClient(
+                base_url=self.api_url, headers={"Authorization": f"Bearer {key}"} if key else {}, timeout=8
+            )
+        return self._http
+
+    async def aclose(self) -> None:
+        pending = list(self._pending_user_requests.values())
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        self._user_cache.clear()
+        if self._http is not None:
+            await self._http.aclose()
+            self._http = None
+
+    async def get_key_set(self) -> KeySetSerialization:
+        filename = "internal-jwks.json" if self.environment == "production" else "dev-jwks.json"
+        response = await self._ensure_http_client().get(f"/.well-known/{filename}")
+        response.raise_for_status()
+        result: KeySetSerialization = response.json()
+        KeySet.import_key_set(result)
+        return result
+
+    async def update_key_set(self) -> None:
+        official = urlparse(self.api_url).hostname in OFFICIAL_ACCOUNTS_HOSTS
+        match self.environment:
+            case "development" | "testing" if official and DEV_JWKS_PATH.exists():
+                keys = json.loads(await asyncio.to_thread(DEV_JWKS_PATH.read_text))
+                KeySet.import_key_set(keys)
+                self.key_set = keys
+            case "development" | "testing" if self.local_key:
+                self.key_set = None
+            case _:
+                self.key_set = await self.get_key_set()
+
+    async def _refresh_keys(self) -> None:
+        async with self._refresh_lock:
+            if tm.monotonic() - self._last_key_refresh < 5:
+                if self._refresh_failed:
+                    raise VerificationKeysUnavailableError
+                return
+            self._last_key_refresh = tm.monotonic()
+            try:
+                self.key_set = await self.get_key_set()
+            except (httpx.HTTPError, ValueError, TypeError, KeyError, JoseError) as error:
+                self._refresh_failed = True
+                self.logger.error("Accounts JWKS refresh failed: %s", type(error).__name__)
+                raise VerificationKeysUnavailableError from error
+            self._refresh_failed = False
+
+    def _decode(self, token: str) -> jwt.Token:
+        keys = list(self.key_set["keys"]) if self.key_set else []
+        if self.local_key:
+            keys = [self.local_key, *(key for key in keys if key.get("kid") != "local")]
+        key_set = KeySet.import_key_set({"keys": keys}) if keys else KeySet([])
+        return jwt.decode(token, key_set, algorithms=["Ed25519"])
+
+    async def verify(self, token: str, *, audience: str | None = None) -> Claims | None:
+        expected_audience = self.service_name if audience is None else audience
         try:
-            self.key_set = await self.get_key_set()
-        except (httpx.HTTPError, json.JSONDecodeError, ValueError):
-            logging.warning(
-                "Failed to fetch JWKS from %s; using committed fallback %s",
-                f"{self.api_url}/.well-known/jwks.json",
-                _FALLBACK_JWKS_PATH,
-                exc_info=True,
-            )
-            self.key_set = _load_committed_jwks()
-
-    def get_public_key(self) -> RSAKey:
-        if self.key_set is None:
-            raise RuntimeError("Key set should be initialized by `update_key_set`")
-        key_data = next((key for key in self.key_set.get("keys", []) if key.get("kid") == self.PUBLIC_KID), None)
-        if key_data is None:
-            raise RuntimeError(f"Public key with kid={self.PUBLIC_KID!r} is missing in JWKS")
-        return RSAKey.import_key(key_data)
-
-    async def get_key_set(self) -> dict[str, Any]:
-        async with httpx.AsyncClient() as client:
-            response = await client.get(f"{self.api_url}/.well-known/jwks.json")
-            response.raise_for_status()
-            return response.json()
-
-    def decode_token(self, token: str) -> UserTokenData | None:
-        """
-        Decode generated by InnoHassle Accounts user JWT token and return user data.
-        If token is invalid, return None.
-        """
-        try:
-            payload = self._get_jwt_claims(token)
-            innohassle_id: str | None = payload.get("uid")
-            email: str | None = payload.get("email")
-            telegram_id: int | None = payload.get("telegram_id")
-            if innohassle_id is None or email is None:
-                raise JoseError("Missing required claims: uid/email")
-            return UserTokenData(
-                innohassle_id=innohassle_id,
-                email=email,
-                telegram_id=telegram_id,
-            )
-        except JoseError:
-            logging.warning("Invalid token", exc_info=True)
+            try:
+                decoded = self._decode(token)
+            except InvalidKeyIdError:
+                if self.local_key and self.key_set is None:
+                    return None
+                await self._refresh_keys()
+                decoded = self._decode(token)
+            kid = decoded.header.get("kid")
+            if not isinstance(kid, str) or not kid:
+                return None
+            if self.local_key and kid == "local":
+                issuer = "innohassle-internal-local"
+            else:
+                issuer = "innohassle-internal" if self.environment == "production" else "innohassle-internal-dev"
+            payload = decoded.claims
+            JWTClaimsRegistry(
+                iss={"essential": True, "value": issuer},
+                aud={"essential": True, "value": expected_audience},
+                exp={"essential": True},
+                iat={"essential": True},
+            ).validate(payload)
+            if payload["aud"] != expected_audience:
+                return None
+            return parse_claims(payload, expected_audience)
+        except (ValueError, TypeError, IndexError, KeyError, JoseError):
+            self.logger.warning("Invalid Accounts credential")
             return None
 
     def get_authorized_client(self) -> httpx.AsyncClient:
-        if not self.api_jwt_token:
-            raise ValueError("API JWT token is not set")
-        return httpx.AsyncClient(
-            headers={"Authorization": f"Bearer {self.api_jwt_token}"},
-            base_url=self.api_url,
-        )
+        if not self.api_key_value():
+            raise ValueError("Accounts API key is not configured")
+        return self._ensure_http_client()
 
-    def _get_jwt_claims(self, token: str) -> dict[str, Any]:
-        pub_key = self.get_public_key()
-        payload = jwt.decode(token, pub_key)
-        claims = payload.claims
-        JWTClaimsRegistry().validate(claims)
-        return claims
+    async def dev_internal_token(self, audience: str) -> str:
+        if self.environment == "production":
+            raise ValueError("Development tokens are disabled in production")
+        key = self.api_key_value()
+        if not key:
+            raise ValueError("A development API key or an explicit local_token is required")
+        fingerprint = hashlib.sha256(f"{self.api_url}|{key}|{audience}".encode()).hexdigest()[:32]
+        path = Path.home() / ".cache" / "innohassle" / f"{fingerprint}.jwt"
+        async with self._token_locks[audience]:
+            cached = await asyncio.to_thread(_cached_token, path)
+            if cached:
+                return cached
+            response = await self.get_authorized_client().post("/dev/internal-token", params={"aud": audience})
+            response.raise_for_status()
+            token = response.json()["access_token"]
+            await asyncio.to_thread(_save_token, path, token)
+            return token
+
+    def _user_cache_time(self) -> float:
+        return tm.monotonic()
+
+    async def _fetch_user(self, client: httpx.AsyncClient, url: str) -> UserSchema | None:
+        response = await client.get(url)
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        user = UserSchema.model_validate(response.json())
+        self._user_cache[url] = user
+        return user
+
+    async def _get_user_by_url(self, client: httpx.AsyncClient, url: str) -> UserSchema | None:
+        user = self._user_cache.get(url)
+        if user is not None:
+            return user.model_copy(deep=True)
+        pending = self._pending_user_requests.get(url)
+        if pending is None:
+            pending = asyncio.create_task(self._fetch_user(client, url))
+            self._pending_user_requests[url] = pending
+
+            def finish_request(task: asyncio.Task[UserSchema | None]) -> None:
+                if self._pending_user_requests.get(url) is task:
+                    del self._pending_user_requests[url]
+                # Retrieve errors even if every waiter was cancelled; active waiters still receive the exception.
+                if not task.cancelled():
+                    task.exception()
+
+            pending.add_done_callback(finish_request)
+        # Cancelling one caller must not cancel the HTTP request shared by other callers.
+        user = await asyncio.shield(pending)
+        return user.model_copy(deep=True) if user is not None else None
 
     async def get_user(
         self,
@@ -150,34 +355,32 @@ class InNoHassleAccounts:
         email: str | None = None,
         telegram_id: int | None = None,
     ) -> UserSchema | None:
-        """
-        Get user by one of the provided identifiers.
-        If multiple identifiers are provided, the first one that exists will be returned.
-        """
-        async with self.get_authorized_client() as client:
-            urls = []
-            if innohassle_id:
-                urls.append(f"/users/by-id/{innohassle_id}")
-            if email:
-                urls.append(f"/users/by-innomail/{email}")
-            if telegram_id:
-                urls.append(f"/users/by-telegram-id/{telegram_id}")
-            for url in urls:
-                response = await client.get(url)
-                try:
-                    response.raise_for_status()
-                    return UserSchema.model_validate(response.json())
-                except httpx.HTTPStatusError as e:
-                    if e.response.status_code == 404:
-                        continue
-                    raise e
-            return None
+        """Look up another user by ID, email or Telegram ID. Cache successful results for five minutes."""
+        client = self.get_authorized_client()
+        urls = []
+        if innohassle_id:
+            urls.append(f"/users/by-id/{innohassle_id}")
+        if email:
+            urls.append(f"/users/by-innomail/{email}")
+        if telegram_id:
+            urls.append(f"/users/by-telegram-id/{telegram_id}")
+        for url in urls:
+            user = await self._get_user_by_url(client, url)
+            if user is not None:
+                return user
+        return None
 
+    async def get_users(self, innohassle_ids: list[str]) -> dict[str, UserSchema | None]:
+        """
+        Get multiple users by ids.
+        """
+        client = self.get_authorized_client()
+        response = await client.post("/users/by-id/get-bulk", json=innohassle_ids)
+        response.raise_for_status()
+        return {k: UserSchema.model_validate(v) if v else None for k, v in response.json().items()}
 
-if settings.accounts:
-    inh_accounts: InNoHassleAccounts = InNoHassleAccounts(
-        api_url=settings.accounts.api_url,
-        api_jwt_token=settings.accounts.api_jwt_token.get_secret_value(),
-    )
-else:
-    raise ImportError("InNoHassle Accounts is not configured in ./settings.yaml")
+    async def get_sport_token(self, innohassle_id: str) -> str:
+        client = self.get_authorized_client()
+        response = await client.get("/tokens/generate-sport-token", params={"innohassle_id": innohassle_id})
+        response.raise_for_status()
+        return response.json()["access_token"]

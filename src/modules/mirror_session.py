@@ -1,21 +1,18 @@
 """
 Session on a mirror host: a copy of this API on another domain, for users whose network cannot reach the main host.
 The browser does not send the session cookie of the main host to the mirror, so the frontend gets a transfer token
-(a JWT that expires in 1 minute) from the main host and exchanges it here for the mirror's own session cookie.
+(a one-use random code that expires in 1 minute) from the main host and exchanges it here for the mirror's own session cookie.
 """
-
-import re
 
 from beanie import PydanticObjectId
 from fastapi import APIRouter, Request
 from pydantic import BaseModel
 
 from src.api import docs
-from src.api.dependencies import UserDep, is_impersonating
+from src.api.dependencies import UserDep, is_impersonating, require_origin
 from src.api.session import MIRROR_SESSION_KEY
-from src.config import settings
 from src.exceptions import InvalidTransferToken, NotEnoughPermissionsException, UserWithoutSessionException
-from src.modules.tokens.repository import TokenRepository
+from src.modules.tokens.mirror import consume_transfer, create_transfer
 from src.modules.users.repository import user_repository
 
 router = APIRouter(prefix="/session/mirror", tags=["Session"])
@@ -41,7 +38,7 @@ async def create_transfer_token(user: UserDep, request: Request) -> TransferToke
     """
     if is_impersonating(request):
         raise NotEnoughPermissionsException("Not available while impersonating")
-    return TransferTokenData(transfer_token=TokenRepository.create_mirror_transfer_token(user))
+    return TransferTokenData(transfer_token=await create_transfer(str(user.id)))
 
 
 @router.post(
@@ -58,12 +55,9 @@ async def set_mirror_session(data: TransferTokenData, request: Request):
     Exchange a transfer token for the session cookie. Call it through the mirror host.
     A session of the main host is kept untouched.
     """
-    # Prevent CSRF, any site could sign in with the attacker's token. Browsers always send Origin with such a POST.
-    origin = request.headers.get("origin")
-    if origin is None or not re.fullmatch(settings.cors_allow_origins_regex, origin):
-        raise NotEnoughPermissionsException("Origin is not allowed")
+    require_origin(request, request.method)
 
-    uid = TokenRepository.verify_mirror_transfer_token(data.transfer_token)
+    uid = await consume_transfer(data.transfer_token)
     if uid is None or not await user_repository.exists(PydanticObjectId(uid)):
         raise InvalidTransferToken()
 
@@ -86,6 +80,7 @@ async def clear_mirror_session(request: Request):
     """
     Clear the session cookie of the mirror host, on sign out. A session of the main host is kept untouched.
     """
+    require_origin(request, request.method)
     if request.session.get(MIRROR_SESSION_KEY):
         request.session.clear()
     return None
